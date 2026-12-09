@@ -16,6 +16,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -99,12 +100,27 @@ def _bot_token() -> str:
     return (b.SECRETS / "slack-bot-token").read_text(encoding="utf-8").strip()
 
 
+READ_METHODS = ("slackLists.items.list",)
+
+
 def slack_post(method: str, body: dict) -> dict:
-    req = urllib.request.Request(f"https://slack.com/api/{method}", data=json.dumps(body).encode(),
-                                 headers={"Authorization": f"Bearer {_bot_token()}",
-                                          "Content-Type": "application/json; charset=utf-8"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read())
+    """A Slack Web API POST. A read (READ_METHODS) that comes back cut off or fails is retried twice, after 1 s and
+    3 s, like dashboard.slack_get: the ~90 KB List read was cut off at 66 KB on 2026-12-09 11:15 and failed the
+    feedback watch. Writes are never retried: one may have landed even though its answer was lost."""
+    import http.client
+    tries = 3 if method in READ_METHODS else 1
+    for attempt in range(tries):
+        req = urllib.request.Request(f"https://slack.com/api/{method}", data=json.dumps(body).encode(),
+                                     headers={"Authorization": f"Bearer {_bot_token()}",
+                                              "Content-Type": "application/json; charset=utf-8"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read())
+        except (http.client.IncompleteRead, urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError):
+            if attempt == tries - 1:
+                raise
+            b.log.warning("%s: read cut off or failed, retrying (%d of %d)", method, attempt + 1, tries - 1)
+            time.sleep(1 + attempt * 2)
 
 
 def load_state() -> dict:
