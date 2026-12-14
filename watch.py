@@ -242,7 +242,7 @@ def pr_state(number: str) -> str:
     return {"MERGEABLE": "mergeable", "CONFLICTING": "conflicts"}.get(m, "checking")
 
 
-_index: dict = {"at": 0.0, "map": {}}
+_index: dict = {"at": 0.0, "map": {}, "shared": set()}
 _index_lock = threading.Lock()   # one history scan at a time; the others wait for its result
 
 
@@ -260,21 +260,22 @@ def thread_index() -> dict[str, str]:
 
 def _build_thread_index() -> dict[str, str]:
     token = d.token_for(REVIEW)
-    found, cursor = {}, None
+    found, shared, cursor = {}, set(), None
     for _ in range(8):
         params = {"channel": REVIEW, "limit": 200}
         if cursor:
             params["cursor"] = cursor
         r = d.slack_get(token, "conversations.history", **params)
         for m in r.get("messages") or []:
-            if m.get("thread_ts", m["ts"]) != m["ts"]:
-                continue
-            for k in re.findall(r"browse/(NJ-\d+)", m.get("text") or ""):
+            k = d.review_parent_key(m)   # one ticket's review request; never an announcement linking several
+            if k:
                 found.setdefault(k, m["ts"])          # newest first, as find_review_thread picks
+            elif m.get("thread_ts", m["ts"]) == m["ts"] and "browse/NJ-" in (m.get("text") or ""):
+                shared.add(m["ts"])                   # links several tickets: no ticket's thread
         cursor = (r.get("response_metadata") or {}).get("next_cursor")
         if not r.get("ok") or not cursor:
             break
-    _index.update(at=time.time(), map=found)
+    _index.update(at=time.time(), map=found, shared=shared)
     return found
 
 
@@ -287,9 +288,20 @@ def thread_owners(ts: str) -> list[str]:
         return []
 
 
+def is_shared_post(ts: str) -> bool:
+    """A top-level post that links several tickets (an announcement): no ticket's review thread (owner 2026-12-14)."""
+    try:
+        thread_index()
+    except Exception:
+        return False
+    return ts in _index["shared"]
+
+
 def owns_thread(key: str, ts: str) -> bool:
     """A thread is a ticket's review thread only if that ticket's link starts it (owner 2026-11-20: NJ-102761 had been
     given NJ-102617's thread, so it showed and was checked against NJ-102617's review)."""
+    if is_shared_post(ts):   # a post linking several tickets (the lead's announcement, 2026-12-14)
+        return False
     owners = thread_owners(ts)
     return not owners or key in owners
 
@@ -501,11 +513,15 @@ def table_sync(dry: bool = False, tickets: dict | None = None) -> dict:
                 cells.append(_cell(colids, "next", rid, text=IN_REVIEW_NEXT))
         # Thread: fill "No thread yet" once the thread exists.
         t_text, t_url = d._rich(f.get(COLS["thread"]) or {})
-        if not t_url or f"/archives/{REVIEW}/" not in t_url:   # none yet, or a link into an earlier review channel
+        t_m = re.search(r"archives/(C[A-Z0-9]+)/p(\d{10})(\d{6})", t_url or "")
+        wrong = bool(t_m) and t_m.group(1) == REVIEW and not owns_thread(key, f"{t_m.group(2)}.{t_m.group(3)}")
+        if not t_url or f"/archives/{REVIEW}/" not in t_url or wrong:   # none yet, an earlier channel, or not its thread
             ts = review_thread(key, row)
             if ts:
                 cells.append(_cell(colids, "thread", rid, text=f"{key} thread", url=thread_link(ts)))
                 out["threads"].append(key)
+            elif wrong:
+                cells.append(_cell(colids, "thread", rid, text="No thread yet"))
     if cells and not list_update(cells, dry):
         out["notes"].append("some List updates failed (see bridge.log)")
     return out

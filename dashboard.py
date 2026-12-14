@@ -538,9 +538,11 @@ def state() -> dict:
     fresh = []   # tickets with a reviewer reply the watch has not seen
     try:   # the watch owns the "which ticket starts this thread" rule; the board asks it (code review 11-20)
         thread_owners_of = b._watch().thread_owners if hasattr(b, "_watch") else (lambda ts: [])
+        shared_post = b._watch().is_shared_post if hasattr(b, "_watch") else (lambda ts: False)
     except Exception:
         b.log.warning("thread owners unavailable this refresh", exc_info=True)
         thread_owners_of = lambda ts: []
+        shared_post = lambda ts: False
     channel_threads = None   # {KEY: parent ts} in the review channel, read once (the watch caches it for 5 minutes)
     w = _watch_state()
     for key, info in seen.items():
@@ -591,6 +593,8 @@ def state() -> dict:
         # Another ticket's thread (its Jira link starts it) is shown as related, never used as this ticket's own
         # review thread for feedback, waits or replies (owner 2026-11-20: NJ-102761 had NJ-102617's thread).
         related = None
+        if rthread and shared_post(rthread["ts"]):   # a post linking several tickets is no ticket's review thread
+            rthread = None
         owners = thread_owners_of(rthread["ts"]) if rthread else []
         if owners and key not in owners:
             related = {**rthread, "owner": owners[0]}
@@ -1244,6 +1248,16 @@ def recorded_thread(key: str) -> dict | None:
     return rec if rec and rec.get("channel") == REVIEW_CHANNEL else None
 
 
+def review_parent_key(m: dict) -> str | None:
+    """The ticket a channel message starts the review thread of: a top-level post that links exactly one Jira ticket.
+    A post that links several is an announcement, not a review request (owner 2026-12-14: the lead's post listing
+    NJ-103415/103416/103417 was taken as NJ-103417's thread, so its review request would never have been posted)."""
+    if m.get("thread_ts", m["ts"]) != m["ts"]:
+        return None
+    keys = set(re.findall(r"browse/(NJ-\d+)", m.get("text") or ""))
+    return keys.pop() if len(keys) == 1 else None
+
+
 def find_review_thread(key: str) -> str | None:
     """The ticket's parent message in the review channel, if one exists (recorded, or in recent history)."""
     rec = recorded_thread(key)
@@ -1259,7 +1273,7 @@ def find_review_thread(key: str) -> str | None:
             params["cursor"] = cursor
         r = slack_get(token, "conversations.history", **params)
         for m in r.get("messages") or []:
-            if f"browse/{key}" in (m.get("text") or "") and m.get("thread_ts", m["ts"]) == m["ts"]:
+            if review_parent_key(m) == key:
                 return m["ts"]
         cursor = (r.get("response_metadata") or {}).get("next_cursor")
         if not r.get("ok") or not cursor:
