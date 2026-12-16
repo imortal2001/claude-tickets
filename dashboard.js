@@ -463,14 +463,16 @@ function classify(rows) {
   const asked = (t) => !!(t.conflict && t.conflict.open);
   const clean = (t) => !!(t.pr && t.pr.main && t.pr.main.mergeable === "MERGEABLE");
   // A Blocked ticket's conflict waits until it is unblocked: it stays in its Blocked group (owner 2026-11-25).
-  const conflictAsk = (t) => !isLive(t) && !t.feedback.open && t.status !== ST().blocked
+  // An Open one nobody asked about stays in its Open group, with Resolve Now → on its card (owner 2026-12-16).
+  const openConflict = (t) => t.status === ST().open && conflicted(t) && !asked(t);
+  const conflictAsk = (t) => !isLive(t) && !t.feedback.open && t.status !== ST().blocked && !openConflict(t)
     && (conflicted(t) || (asked(t) && !clean(t)));
   const conflictFixed = (t) => !isLive(t) && !t.feedback.open && asked(t) && clean(t);
-  const replyDue = (t) => !isLive(t) && !t.feedback.open && !conflictAsk(t) && ((t.reply && t.reply.needed) || conflictFixed(t));
+  const replyDue = (t) => !isLive(t) && !t.feedback.open && !conflictAsk(t) && !openConflict(t) && ((t.reply && t.reply.needed) || conflictFixed(t));
   // Every Jira In Review ticket that isn't being worked on, needing changes or needing a reply waits on the reviewer
   // (owner 2026-11-23: no separate "In Review" group, also when the review thread can't be read).
   const reviewWait = (t) => t.status === ST().review && !isLive(t) && !t.feedback.open && !conflictAsk(t) && !replyDue(t);
-  return {isLive, conflictAsk, replyDue, reviewWait,
+  return {isLive, openConflict, conflictAsk, replyDue, reviewWait,
     live: rows.filter(isLive), waiting: rows.filter((t) => !isLive(t) && t.feedback.open),
     conflicts: rows.filter(conflictAsk), toReply: rows.filter(replyDue), waitingReview: rows.filter(reviewWait)};
 }
@@ -574,7 +576,8 @@ function renderView() {
   const waitingReview = c.waitingReview.map((t) => ({...t, _moved: true, _wait: true}))
     .sort((a, b) => (waitSince(a) || Infinity) - (waitSince(b) || Infinity));
   const groups = {};
-  for (const t of rows.filter((x) => !isLive(x) && !x.feedback.open && !conflictAsk(x) && !replyDue(x) && !reviewWait(x))) (groups[ORDER.includes(t.status) ? t.status : "Other"] ||= []).push(t);
+  for (const t of rows.filter((x) => !isLive(x) && !x.feedback.open && !conflictAsk(x) && !replyDue(x) && !reviewWait(x)))
+    (groups[ORDER.includes(t.status) ? t.status : "Other"] ||= []).push(c.openConflict(t) ? {...t, _conflict: true} : t);
   const names = [...ORDER, "Other"].filter((g) => groups[g]);
   // The chevron at the right end of a section's header collapses it to that header (owner 2026-11-24).
   // While the filter box has text, every section shows its matches, collapsed or not.

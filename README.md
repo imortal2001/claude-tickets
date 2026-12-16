@@ -440,8 +440,9 @@ feedback. The card goes to **Conflict to fix** instead of Action needed, with a 
 **Resolve Now →** button: it sends the conflict prompt in the ticket's chat, so it runs alongside like the chat's
 branch prompts, and never starts a Fix Now round. The report channel gets "A merge conflict to fix on <KEY>".
 A ticket whose PR into main conflicts goes there too, asked about or not ("PR #N conflicts with main, so it can't
-merge"), unless it is running, has real feedback (then Fix Now merges main as part of the round), or is Blocked (it stays
-in its Blocked group until it is unblocked). Once GitHub says the
+merge"), unless it is running, has real feedback (then Fix Now merges main as part of the round), is Blocked (it stays
+in its Blocked group until it is unblocked), or is Open and nobody asked about the conflict (it stays in its Open group,
+with the same note and **Resolve Now →**). Once GitHub says the
 PR merges cleanly, one the reviewer asked about moves to **Fixed: reply to the reviewer** ("Conflict fixed → reply in
 the review thread"; your reply clears it), and one nobody asked about goes straight back to **Waiting for review**.
 
