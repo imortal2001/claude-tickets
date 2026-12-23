@@ -409,6 +409,19 @@ def _next_job(own: "queue.Queue[dict]", slot: dict) -> tuple:
             own.not_empty.wait(1)
 
 
+def session_exists(session_id: str | None) -> bool:
+    return bool(session_id) and next(iter(PROJECTS.glob(f"*/{session_id}.jsonl")), None) is not None
+
+
+def restart_kind(job: dict, entry: dict, key: str) -> str | None:
+    """For a Resume → whose session has no transcript: the job kind that starts its run again ("start", "fix" or
+    "review", from the session name), or None to resume as usual."""
+    sid = entry.get("session_id")
+    if job.get("kind") != "reply" or not job.get("resume") or not sid or session_exists(sid):
+        return None
+    return {key: "start", f"{key}-fix": "fix", f"{key}-review": "review"}.get(entry.get("session_name") or "")
+
+
 def worker(client, q: "queue.Queue[dict] | None" = None, slot: dict | None = None) -> None:
     """Runs jobs one at a time in one run slot: the main slot (its queue, then waiting conflict fixes) or the side
     slot (conflict fixes)."""
@@ -430,6 +443,13 @@ def worker(client, q: "queue.Queue[dict] | None" = None, slot: dict | None = Non
         slot.update(key=key, thread_ts=thread_ts, kind=job["kind"], override=clean_override(job.get("override")))
         try:
             entry = get_thread(thread_ts) or {}
+            restart = restart_kind(job, entry, key)
+            if restart:
+                # Stopped or failed before its first step, the run left no transcript and `--resume` fails with "No
+                # conversation found" (NJ-101598, 2026-12-23): Resume → starts that run again in the same thread.
+                runlog_append(thread_ts, "system", f"{key}: the earlier session never started, so this starts the run again")
+                job = {**job, "kind": restart}
+                slot.update(kind=restart)
             if job["kind"] in ("start", "fix", "review") and is_local(thread_ts):
                 what = {"fix": "fixing review feedback", "review": "reviewing the PR (report only)"}.get(job["kind"], "migrating")
                 # Migrate: say what the session is doing first, before its plan report (owner request 2026-11-17).
