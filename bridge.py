@@ -11,6 +11,7 @@ chat and the final report. A reply in a run's Slack thread, when Slack run repor
 from __future__ import annotations
 
 import json
+from datetime import datetime
 import logging
 import os
 import queue
@@ -154,7 +155,7 @@ jobs: "queue.Queue[dict]" = queue.Queue()
 current: dict = {"proc": None, "key": None, "thread_ts": None, "since": None}
 # A second run slot (owner decision 2026-11-25): a merge-only conflict fix (the card's "Resolve Now" or the chat's
 # branch prompts) starts at once while another ticket runs, instead of waiting behind it. It works in the ticket's own
-# worktree (the runbook's rule E), so the two never share a checkout. Everything else still runs one at a time.
+# worktree (the runbook's rule F), so the two never share a checkout. Everything else still runs one at a time.
 side: dict = {"proc": None, "key": None, "thread_ts": None, "since": None}
 side_jobs: "queue.Queue[dict]" = queue.Queue()
 side_waiting: list[str] = []   # labels of the conflict fixes waiting for a slot (the header shows them; Stop removes them)
@@ -247,13 +248,30 @@ COMPACT_MODEL = ["--model", "claude-sonnet-5-5", "--effort", "medium"]   # the s
 COMPACT_FOCUS = workflow.prompt("compact_focus")
 
 
+def _entry_epoch(o: dict, fallback: float) -> float:
+    """Epoch of a session entry's own `timestamp` (UTC ISO), or `fallback` when it has none."""
+    ts = o.get("timestamp")
+    if not ts:
+        return fallback
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return fallback
+
+
 def session_size(session_id: str | None) -> tuple[int, float]:
-    """(tokens of context at the session's last step, epoch of that step). After a /compact, its post-size."""
+    """(tokens of context at the session's last step, epoch of that step). After a /compact, its post-size.
+
+    The epoch is the step's own timestamp, not the file's mtime: a process that exits after a stop or a usage-limit
+    failure appends untimed bookkeeping lines (last-prompt, cost-state, ...), and a bridge restart can do that much
+    later, so the mtime looked fresh and NJ-101608's 14:01 Resume (2026-12-03) skipped the compaction after 85 idle
+    minutes and reloaded 250k tokens."""
     if not session_id:
         return 0, 0.0
     f = next(iter(PROJECTS.glob(f"*/{session_id}.jsonl")), None)
     if not f:
         return 0, 0.0
+    mtime = f.stat().st_mtime
     with f.open("rb") as fh:
         fh.seek(max(0, f.stat().st_size - 3_000_000))
         tail = fh.read().decode("utf-8", "replace").splitlines()[1:]
@@ -263,12 +281,13 @@ def session_size(session_id: str | None) -> tuple[int, float]:
         except ValueError:
             continue
         if o.get("subtype") == "compact_boundary":
-            return int((o.get("compactMetadata") or {}).get("postTokens") or 0), f.stat().st_mtime
+            return int((o.get("compactMetadata") or {}).get("postTokens") or 0), _entry_epoch(o, mtime)
         u = (o.get("message") or {}).get("usage") if o.get("type") == "assistant" else None
         if u:
             n = u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
-            return n, f.stat().st_mtime
-    return 0, f.stat().st_mtime
+            if n:   # a synthetic error reply (e.g. "You've hit your 5-hour limit") carries zero usage: look further back
+                return n, _entry_epoch(o, mtime)
+    return 0, mtime
 
 
 def compact_session(client, key: str, thread_ts: str, session_id: str | None, why: str) -> bool:
@@ -441,11 +460,12 @@ def worker(client, q: "queue.Queue[dict] | None" = None, slot: dict | None = Non
                 update_thread(thread_ts, status="running", last_run=time.strftime("%Y-%m-%d %H:%M"))
                 # a Resume → / auto-resume is not a message from the owner, so it is not read as a question
                 prompt = (RESUME_PROMPT if job.get("resume") else REPLY_PROMPT).format(key=key, text=job["text"])
-                if job.get("resume"):
+                if entry.get("session_id"):   # a Resume → and a typed reply both reload the whole session (2026-12-04)
                     _, last = session_size(entry.get("session_id"))
                     if last and time.time() - last > COMPACT_IDLE:   # the cache has expired: summarise before reloading
                         slot.update(kind="compact")
-                        compact_session(client, key, thread_ts, entry.get("session_id"), "idle over an hour before Resume")
+                        compact_session(client, key, thread_ts, entry.get("session_id"),
+                                        "idle over an hour before " + ("Resume" if job.get("resume") else "a reply"))
                         slot.update(kind=job["kind"])
                 res = run_claude(prompt, key, entry.get("session_id"))
             if res.get("session_id"):
