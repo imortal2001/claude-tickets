@@ -36,14 +36,16 @@ SECRETS = HOME / ".claude" / "secrets"
 REPO = workspace.REPO
 CLAUDE = HOME / ".local" / "bin" / "claude"
 # Model and effort of every headless run; the subagents it starts inherit them (agents use `model: inherit`).
-# Default Opus 5.5 at high effort (owner request 2026-11-17); without the flags `claude -p` fell back to medium.
+# Default Opus at high effort (owner request 2026-11-17; Opus 5.6 since 2026-12-23); without the flags `claude -p`
+# fell back to medium.
 # The owner picks them in the dashboard header; run_settings.json holds the choice and is read at each launch.
 RUN_SETTINGS = HOME / ".claude" / "jira-automation" / "slack-bridge" / "run_settings.json"
-MODELS = {"claude-opus-5-5": "Opus 5.5", "claude-fable-5-2": "Fable 5.2", "claude-sonnet-5-5": "Sonnet 5.5"}
+MODELS = {"claude-opus-5-6": "Opus 5.6", "claude-opus-5-5": "Opus 5.5", "claude-fable-5-2": "Fable 5.2", "claude-sonnet-5-5": "Sonnet 5.5"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-DEFAULT_RUN = {"model": "claude-opus-5-5", "effort": "high"}
-# The Agent tool takes an alias, not a model id.
-MODEL_ALIAS = {"claude-opus-5-5": "opus", "claude-fable-5-2": "fable", "claude-sonnet-5-5": "sonnet"}
+DEFAULT_RUN = {"model": "claude-opus-5-6", "effort": "high"}
+# The Agent tool takes an alias, not a model id. None: no alias reaches that model (this CLI's "opus" is still Opus
+# 5.5), so the reviewer inherits the run's model instead.
+MODEL_ALIAS = {"claude-opus-5-6": None, "claude-opus-5-5": "opus", "claude-fable-5-2": "fable", "claude-sonnet-5-5": "sonnet"}
 
 
 # The feedback watch reads threads and syncs the table: Sonnet is enough (owner request 2026-11-17).
@@ -67,10 +69,15 @@ def run_settings() -> dict:
             "watch": _pick(s.get("watch"), DEFAULT_WATCH)}
 
 
-def review_note(r: dict) -> str:
-    return (f"\n\n[Reviewer model — owner choice] Every reviewer subagent you start (front-reviewer, middleware-reviewer, "
-            f"sdd-verifier, or any independent / adversarial review agent) runs with model \"{MODEL_ALIAS[r['model']]}\" and "
-            f"effort \"{r['effort']}\": pass both on the Agent call.")
+def review_note(r: dict, run_model: str | None = None) -> str:
+    who = ("front-reviewer, middleware-reviewer, sdd-verifier, or any independent / adversarial review agent")
+    alias = MODEL_ALIAS.get(r["model"])
+    if alias is None and r["model"] == run_model:
+        return (f"\n\n[Reviewer model — owner choice] Every reviewer subagent you start ({who}) runs with your own "
+                f"model ({MODELS[r['model']]}) and effort \"{r['effort']}\": leave the Agent call's model unset so it "
+                f"inherits yours, and pass the effort.")
+    return (f"\n\n[Reviewer model — owner choice] Every reviewer subagent you start ({who}) runs with model "
+            f"\"{alias or 'opus'}\" and effort \"{r['effort']}\": pass both on the Agent call.")
 
 
 def model_args(s: dict | None = None) -> list[str]:
@@ -326,7 +333,7 @@ def run_claude(prompt: str, key: str, session_id: str | None, new_session_id: st
     is_fix = not is_review and (cur.get("kind") == "fix" or tmode == "fix")
     ms = allset["review"] if is_review else allset["fix"] if is_fix else allset
     ms = cur.get("override") or ms   # this run only, chosen in the confirm dialog
-    cmd = [str(CLAUDE), "-p", prompt + HEADLESS_NOTE + ("" if is_review else review_note(allset["review"])), *model_args(ms),
+    cmd = [str(CLAUDE), "-p", prompt + HEADLESS_NOTE + ("" if is_review else review_note(allset["review"], ms["model"])), *model_args(ms),
            "--settings", HOOK_SETTINGS, "--permission-mode", "auto", "--output-format", "json"]
     if session_id:
         cmd += ["--resume", session_id]
