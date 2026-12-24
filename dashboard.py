@@ -1454,24 +1454,129 @@ def post_ready_reply(client, key: str, review_ts: str, report: str = "", run_thr
     return r["ts"]
 
 
+def post_for_review(client, key: str, thread_ts: str, text: str) -> None:
+    """After a migration: the review channel's parent (the Jira link) and the "ready for review" reply under it."""
+    # A failure here says so in the run's chat (NJ-102794, 2026-11-20: the reply crashed and only launchd.err.log knew).
+    try:
+        review_ts = post_review_parent(client, key, thread_ts)
+        if not review_ts:
+            b.post(client, thread_ts, "⚠️ Could not post the review thread's parent (bridge.log says why). "
+                                      "Post the ticket's Jira link in the review channel yourself.")
+        elif not post_ready_reply(client, key, review_ts, text, thread_ts):
+            b.post(client, thread_ts, "⚠️ Could not post the \"ready for review\" reply (no main PR found, or Slack refused; "
+                                      "bridge.log says why). Reply in the review thread from Claude Tickets.")
+    except Exception as exc:
+        b.log.exception("ready-for-review step failed for %s", key)
+        b.post(client, thread_ts, f"⚠️ The ready-for-review step failed ({type(exc).__name__}). "
+                                  "Reply in the review thread from Claude Tickets.")
+
+
+# ---------- held review posts (owner request 2026-12-24: a report finished after hours goes out at 09:10) ----------
+# held_posts.json: {"holds": {KEY: ISO time}, "pending": {KEY: {"thread_ts", "text", "at"}}}. A migration that finishes
+# after hours (QUIET_FROM–POST_AT) or before a hold set for its ticket keeps its two review-channel posts here; the
+# "held-posts" thread sends them at that time (it survives a bridge restart, since the file does).
+HELD_FILE = Path(__file__).with_name("held_posts.json")
+
+
+def _held() -> dict:
+    st = read_json(HELD_FILE, {})
+    st.setdefault("holds", {})
+    st.setdefault("pending", {})
+    return st
+
+
+def _write_held(st: dict) -> None:
+    HELD_FILE.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# After-hours rule (owner request 2026-12-24): a migration that finishes from 18:00 until 09:00 posts to the review
+# channel at the next 09:10 — the same morning when it finishes after midnight, the next morning when before. One that
+# finishes from 09:00 until 18:00 posts at once.
+QUIET_FROM = (18, 0)
+QUIET_UNTIL = (9, 0)
+POST_AT = (9, 10)
+
+
+def next_post_time(now: float | None = None) -> float | None:
+    """The 09:10 that a finish at `now` waits for, or None inside working hours (09:00–18:00)."""
+    import datetime as _dt
+    t = _dt.datetime.fromtimestamp(time.time() if now is None else now)
+    post = t.replace(hour=POST_AT[0], minute=POST_AT[1], second=0, microsecond=0)
+    if (t.hour, t.minute) < QUIET_UNTIL:
+        return post.timestamp()
+    if (t.hour, t.minute) >= QUIET_FROM:
+        return (post + _dt.timedelta(days=1)).timestamp()
+    return None
+
+
+def hold_until(key: str) -> float | None:
+    """The epoch time `key`'s review posts wait for: a hold set for the ticket in held_posts.json, else the after-hours
+    rule; None when they go out now."""
+    import datetime as _dt
+    raw = _held()["holds"].get(key)
+    try:
+        at = _dt.datetime.fromisoformat(raw).timestamp() if raw else None
+    except ValueError:
+        at = None
+    if at and at > time.time():
+        return at
+    return next_post_time()
+
+
+def hold_review_posts(client, key: str, thread_ts: str, text: str, until: float) -> None:
+    with b._state_lock:
+        st = _held()
+        st["pending"][key] = {"thread_ts": thread_ts, "text": text, "at": until}
+        _write_held(st)
+    when = time.strftime("%m-%d %H:%M", time.localtime(until))
+    b.post(client, thread_ts, f"🕘 {key}: the review-channel posts (Jira link + \"ready for review\") are held "
+                              f"until {when}; they go out then.")
+    b.log.info("review posts for %s held until %s", key, when)
+
+
+def post_due_holds() -> None:
+    """Send the held review posts whose time has come (the held-posts thread calls this every 30 s)."""
+    if b is None or client is None:
+        return
+    now = time.time()
+    with b._state_lock:
+        st = _held()
+        due = {k: p for k, p in st["pending"].items() if p.get("at", 0) <= now}
+        for k in due:
+            st["pending"].pop(k, None)
+            st["holds"].pop(k, None)
+        if due:
+            _write_held(st)
+    for k, p in due.items():
+        b.log.info("posting the held review posts for %s", k)
+        post_for_review(client, k, p["thread_ts"], p.get("text") or "")
+
+
+def _held_loop() -> None:
+    while True:
+        time.sleep(30)
+        mod = sys.modules.get(__name__)   # the newest code after a live reload
+        try:
+            mod.post_due_holds()
+        except Exception:
+            if mod and mod.b:
+                mod.b.log.exception("held review posts failed")
+
+
+if not any(t.name == "held-posts" for t in threading.enumerate()):
+    threading.Thread(target=_held_loop, daemon=True, name="held-posts").start()
+
+
 def on_job_finished(client=None, key: str = "", kind: str = "", mode: str = "", text: str = "", thread_ts: str = "", **_):
     first = (text or "").splitlines()[0] if text else ""
     # A migrate thread's later turns (Resume →, auto-resume, a reply) reach here as mode "reply" — the thread has no mode
     # of its own — so they count too (NJ-101597 finished through Resume → and its parent was skipped, 2026-11-17).
     if mode in ("start", "migrate", "reply", None, "") and kind in ("start", "reply") and WF.MIGRATED in first and KEY_RE.match(key):
-        # A failure here says so in the run's chat (NJ-102794, 2026-11-20: the reply crashed and only launchd.err.log knew).
-        try:
-            review_ts = post_review_parent(client, key, thread_ts)
-            if not review_ts:
-                b.post(client, thread_ts, "⚠️ Could not post the review thread's parent (bridge.log says why). "
-                                          "Post the ticket's Jira link in the review channel yourself.")
-            elif not post_ready_reply(client, key, review_ts, text, thread_ts):
-                b.post(client, thread_ts, "⚠️ Could not post the \"ready for review\" reply (no main PR found, or Slack refused; "
-                                          "bridge.log says why). Reply in the review thread from Claude Tickets.")
-        except Exception as exc:
-            b.log.exception("ready-for-review step failed for %s", key)
-            b.post(client, thread_ts, f"⚠️ The ready-for-review step failed ({type(exc).__name__}). "
-                                      "Reply in the review thread from Claude Tickets.")
+        until = hold_until(key)
+        if until:
+            hold_review_posts(client, key, thread_ts, text, until)
+        else:
+            post_for_review(client, key, thread_ts, text)
     # A finished fix round updates the ticket table's Waiting on + Next step (owner request 2026-11-17).
     # ("fix them now" answered in a Review → chat runs a fix round in that review conversation, mode "review")
     if mode in ("fix", "review") and KEY_RE.match(key or ""):
