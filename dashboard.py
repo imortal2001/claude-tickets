@@ -513,6 +513,10 @@ def run_stats(days: int = 7) -> dict:
 
 
 def state() -> dict:
+    try:
+        _promote_conflict_asks()
+    except Exception:
+        b.log.exception("moving a queued conflict request to the side slot failed")
     seen = read_json(b.SEEN_FILE, {})
     jobs_state = b.load_state()
     auto = read_json(b.HOME / ".claude/jira-automation/state.json", {}).get("tickets", {})
@@ -1125,6 +1129,37 @@ def chat_view(ts: str) -> dict:
     return read_local(ts)
 
 
+# A typed chat message that asks for a conflict fix (owner 2026-12-24: "fix the conflict in staging" waited 8 h behind
+# another ticket's migrate): it runs in the side slot like the "Resolve Now →" button and the red chips do.
+CONFLICT_ASK_RE = re.compile(r"conflict|コンフリクト|競合|merge\s+(?:origin/)?(?:main|deploy/stg|stg|staging)\b", re.I)
+
+
+def asks_conflict(text: str) -> bool:
+    return bool(CONFLICT_ASK_RE.search(text or ""))
+
+
+def _promote_conflict_asks() -> None:
+    """Move a typed conflict request already waiting in the main queue to the side slot, while another ticket holds
+    the main slot and the side slot is free (requests queued before asks_conflict existed, or while the side slot
+    was busy)."""
+    busy, side = b.current.get("key"), getattr(b, "side", None) or {}
+    if not hasattr(b, "side_jobs") or not busy or side.get("key"):
+        return
+    with b.jobs.mutex:
+        job = next((j for j in b.jobs.queue if j.get("kind") in ("reply", "chat") and not j.get("label")
+                    and j.get("key") != busy and asks_conflict(j.get("text"))), None)
+        if job is not None:
+            b.jobs.queue.remove(job)
+    if job is None:
+        return
+    b.jobs.task_done()   # it left the main queue without a worker taking it (as _drop_queued does)
+    b.update_thread(job["thread_ts"], conflict=True)
+    b.side_jobs.put({**job, "label": f"{job['key']} (conflict)"})
+    b.runlog_append(job["thread_ts"], "system", f"↪ {job['key']}: a conflict fix — moved to the second slot, "
+                                                f"it starts alongside {busy}.")
+    b.log.info("moved the queued conflict request for %s to the side slot", job["key"])
+
+
 def _queue_for(key: str, side: bool) -> tuple:
     """The queue a chat job for `key` goes in, the reply's wording, and the extra fields of its job. A conflict fix
     (`side`) starts in the side slot while another ticket holds the main one; anything else, or with the main slot
@@ -1153,6 +1188,7 @@ def start_chat(key: str, text: str, fresh: bool = False, side: bool = False) -> 
         return False, "Write a message."
     if key not in read_json(b.SEEN_FILE, {}):
         return False, f"{key} is not one of your tickets."
+    side = side or asks_conflict(text)
     q, msg, extra = _queue_for(key, side)
     head = f"💬 *{key}* — chat · session `{key}-chat`"
     tid = f"local-{time.time():.6f}"
@@ -1196,7 +1232,8 @@ def post_reply(channel: str, ts: str, text: str, side: bool = False) -> tuple[bo
             b.log.info("add-on queued for %s (%s)", entry["key"], ts)
             return True, "Add-on queued — Claude gets it after its next step."
         b.runlog_append(ts, "you", text)
-        side = side or bool(entry.get("conflict"))   # a follow-up in a conflict fix's conversation stays alongside
+        # a follow-up in a conflict fix's conversation stays alongside; so does a typed conflict request
+        side = side or bool(entry.get("conflict")) or asks_conflict(text)
         b.update_thread(ts, status="queued", status_before=entry.get("status"), **({"conflict": True} if side else {}))
         q, msg, extra = _queue_for(entry["key"], side)
         q.put({"kind": "reply", "key": entry["key"], "thread_ts": ts, "text": text, **extra})
