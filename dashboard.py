@@ -1131,7 +1131,13 @@ def chat_view(ts: str) -> dict:
 
 # A typed chat message that asks for a conflict fix (owner 2026-12-24: "fix the conflict in staging" waited 8 h behind
 # another ticket's migrate): it runs in the side slot like the "Resolve Now →" button and the red chips do.
-CONFLICT_ASK_RE = re.compile(r"conflict|コンフリクト|競合|merge\s+(?:origin/)?(?:main|deploy/stg|stg|staging)\b", re.I)
+# Also "update the PR for deploy/stg" / "rebase the stg PR" / "sync staging" (owner 2026-12-28: that NJ-103478 ask
+# waited behind NJ-102813 while its stg PR was conflicting).
+_STG = r"(?:deploy/stg|stg|staging)"
+_REDO = r"(?:update|fix|refresh|rebase|sync|redo|rebuild|recreate)"
+CONFLICT_ASK_RE = re.compile(
+    r"conflict|コンフリクト|競合|merge\s+(?:origin/)?(?:main|deploy/stg|stg|staging)\b"
+    rf"|\b{_REDO}\b[^.\n]{{0,40}}?\b{_STG}\b|\b{_STG}\b[^.\n]{{0,15}}?\bPR\b[^.\n]{{0,20}}?\b{_REDO}", re.I)
 
 
 def asks_conflict(text: str) -> bool:
