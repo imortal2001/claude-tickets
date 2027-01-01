@@ -56,7 +56,12 @@ FEEDBACK_RE = re.compile(
 # A conflict ask (owner 2026-11-25): the reviewer only asks to fix a merge conflict ("please check the conflict again").
 # It is not feedback: the card goes to "Conflict to fix" with a Resolve Now button, never Fix Now. A message that
 # also asks for other changes, or comes with a review report, stays feedback.
-CONFLICT_ASK_RE = re.compile(r"conflict|コンフリクト|競合", re.I)
+# Also a plain "merge the latest main into this branch" (owner 2027-01-01: NJ-103417's 09:24 ask named no conflict
+# and was read as "no new feedback").
+CONFLICT_ASK_RE = re.compile(
+    r"conflict|コンフリクト|競合|\bmerge (?:the )?(?:latest |newest |current )?(?:origin/)?main\b"
+    r"|\b(?:origin/)?main (?:branch )?into (?:this|the|your) (?:PR|branch)\b|\b(?:pull|take) (?:in )?(?:the )?(?:latest |newest )?main\b"
+    r"|最新の\s*main|mainを(?:\s*)?(?:マージ|取り込)", re.I)
 # ...and asks for something: "please", "could you", "fix / resolve the conflict", "take / merge main". Without one,
 # "Thanks for fixing the conflict, merged" is a closing note, not a conflict to fix (code review 2026-11-25).
 ASK_MARKER_RE = re.compile(
