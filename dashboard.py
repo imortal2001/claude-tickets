@@ -1263,6 +1263,10 @@ def post_reply(channel: str, ts: str, text: str, side: bool = False) -> tuple[bo
     if not r.get("ok"):
         return False, f"Slack said: {r.get('error')}" + (" — add the chat:write user scope and reinstall." if r.get("error") == "missing_scope" else "")
     b.log.info("dashboard reply posted in %s thread %s", "review" if channel == REVIEW_CHANNEL else "run", ts)
+    # Re-read the thread on the next look, so the card leaves "Fixed: reply to the reviewer" at once instead of
+    # after the 5-minute thread cache (owner 2026-12-30: NJ-103417 stayed there 5 min after the reply; Slack's
+    # review-channel events, which would drop the cache too, are not arriving).
+    mark_thread_stale(channel, ts)
     return True, "Reply sent."
 
 
