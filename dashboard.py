@@ -1185,6 +1185,11 @@ def _queue_for(key: str, side: bool) -> tuple:
     return b.jobs, (f"Queued — Claude starts after {busy}." if busy and busy != key else "Sent to Claude."), {}
 
 
+def _session_saved(session_id: str) -> bool:
+    """True when the Claude session has a transcript, i.e. `--resume` can continue it."""
+    return next(iter((Path.home() / ".claude" / "projects").glob(f"*/{session_id}.jsonl")), None) is not None
+
+
 def start_chat(key: str, text: str, fresh: bool = False, side: bool = False) -> tuple:
     """Chat → on a ticket with no chat yet (or New chat): the first message opens a local conversation and
     continues the ticket's last run session itself (owner decision: no fork), or starts a blank <KEY>-chat
@@ -1202,7 +1207,7 @@ def start_chat(key: str, text: str, fresh: bool = False, side: bool = False) -> 
     b.runlog_append(tid, "system", head)
     b.runlog_append(tid, "you", text)
     run = None if fresh else last_run(key)
-    fork = run if run and run.get("session_id") else None
+    fork = run if run and run.get("session_id") and _session_saved(run["session_id"]) else None   # no transcript: blank
     b.update_thread(tid, key=key, mode="chat", status="queued", started=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     forked_from_ts=fork["thread_ts"] if fork else None,
                     forked_from=fork["session_id"] if fork else None, **({"conflict": True} if side else {}))
@@ -1237,6 +1242,12 @@ def post_reply(channel: str, ts: str, text: str, side: bool = False) -> tuple[bo
                                           "(or right after the run, if it finishes first).")
             b.log.info("add-on queued for %s (%s)", entry["key"], ts)
             return True, "Add-on queued — Claude gets it after its next step."
+        if entry.get("session_id") and not _session_saved(entry["session_id"]):
+            # Its session left no transcript (NJ-101597, 2027-01-01: the 11-19 fix failed before its first step), so
+            # continuing it fails with "No conversation found": the message opens a new chat for the ticket instead.
+            b.runlog_append(ts, "system", "This run's session was never saved, so your message went to a new chat.")
+            b.log.info("session %s of %s has no transcript: the reply starts a new chat", entry["session_id"], entry["key"])
+            return start_chat(entry["key"], text, fresh=True, side=side)
         b.runlog_append(ts, "you", text)
         # a follow-up in a conflict fix's conversation stays alongside; so does a typed conflict request
         side = side or bool(entry.get("conflict")) or asks_conflict(text)
