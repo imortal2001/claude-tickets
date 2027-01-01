@@ -100,14 +100,20 @@ def read_json(path: Path, default):
 def fetch_prs() -> dict:
     """Open PRs whose title names a ticket: key -> {main: {...}, stg: [...]}."""
     out: dict = {}
+    err = "no answer"
     try:
-        raw = subprocess.run(
+        res = subprocess.run(
             ["gh", "pr", "list", "--repo", W.GH_REPO, "--state", "open", "--limit", "400",
              "--json", "number,title,headRefName,mergeable,baseRefName,url,isDraft,updatedAt"],
-            capture_output=True, text=True, timeout=60).stdout
-        prs = json.loads(raw or "[]")
+            capture_output=True, text=True, timeout=60)
+        err = res.stderr.strip()[:80] or f"exit {res.returncode}"
+        prs = json.loads(res.stdout) if res.returncode == 0 and res.stdout.strip() else None
     except (subprocess.SubprocessError, json.JSONDecodeError):
-        return out
+        prs = None
+    if not isinstance(prs, list):
+        # A failed read is not "no open PRs": raise, so cached() keeps the last list (owner 2027-01-01: every card
+        # showed "no PR" for two minutes after one failed `gh pr list`).
+        raise RuntimeError(f"gh pr list failed: {err}")
     assets = fetch_asset_checks()
     # Every merge into main makes GitHub recompute each PR's mergeable ("UNKNOWN" meanwhile). Until it has the new
     # answer, a PR keeps its last known one, marked "rechecking", and the board asks again every 20 s instead of every
@@ -121,7 +127,7 @@ def fetch_prs() -> dict:
             known[pr["number"]] = m
         elif pr["number"] in known:
             m, rechecking = known[pr["number"]], True
-        found = {f"NJ-{n}" for n in re.findall(r"(?i)nj[-_ ]?(\d{5,6})", pr.get("title", "") + " " + pr.get("headRefName", ""))}
+        found = pr_tickets(pr)
         for key in found:
             slot = out.setdefault(key, {"main": None, "stg": []})
             item = {"number": pr["number"], "url": pr["url"], "mergeable": m, "rechecking": m != pr.get("mergeable"),
@@ -136,6 +142,20 @@ def fetch_prs() -> dict:
     if stale:   # reading one PR makes GitHub compute its mergeable now, instead of whenever it gets to it
         threading.Thread(target=_nudge_mergeable, args=(stale[:20],), daemon=True, name="pr-mergeable-nudge").start()
     return out
+
+
+_KEY_IN = re.compile(r"(?i)nj[-_ ]?(\d{5,6})")
+
+
+def pr_tickets(pr: dict) -> set:
+    """The tickets a PR belongs to: those its branch names and those its title starts with ("[NJ-…] …", "NJ-…: …");
+    only when neither names one, any ticket its title mentions. A passing mention is not ownership (owner
+    2027-01-01: #3381, NJ-103544's PR, says "follow-up to NJ-101608", so NJ-101608's card showed #3381 and its
+    conflict instead of its own #2806)."""
+    title = pr.get("title") or ""
+    lead = re.match(r"\s*(?:\[[^\]]*\]\s*|nj[-_ ]?\d{5,6}\s*[:,]?\s*)+", title, re.I)
+    keys = {f"NJ-{n}" for n in _KEY_IN.findall((pr.get("headRefName") or "") + " " + (lead[0] if lead else ""))}
+    return keys or {f"NJ-{n}" for n in _KEY_IN.findall(title)}
 
 
 def _nudge_mergeable(numbers: list) -> None:
