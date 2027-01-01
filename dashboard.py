@@ -462,6 +462,23 @@ def is_conflict_run(ts: str, entry: dict) -> bool:
     return bool(mine) and bool(CONFLICT_RE.match(mine[-1]))
 
 
+def conflict_turn_after(ts: str) -> float | None:
+    """When the run's last turn was only a conflict fix (the owner's last message in it is a conflict quick prompt or
+    a typed conflict request): the time the turn before it ended, so the reply that turn needed is what counts
+    (owner 2027-01-01: NJ-101598's conflict fix at 13:41 sent the card back to "reply" after the 13:15 reply).
+    0.0 when the conflict prompt opened the conversation; None when the last turn was other work."""
+    rec = b.runlog_read(ts) if hasattr(b, "runlog_read") else {}
+    msgs = rec.get("messages") or []
+    mine = [i for i, m in enumerate(msgs) if m.get("who") == "you"]
+    if not mine:
+        return None
+    text = msgs[mine[-1]].get("text", "")
+    if not (CONFLICT_RE.match(text) or asks_conflict(text)):
+        return None
+    before = [m.get("t") for m in msgs[:mine[-1]] if m.get("who") == "claude" and m.get("t")]
+    return float(before[-1]) if before else 0.0
+
+
 def queue_labels(key: str) -> tuple:
     """Every label a ticket's queued job can carry (the header's Queued list; Stop and Resume look them up)."""
     return key, f"{key} (fix)", f"{key} (review)", f"{key} (resume)", f"{key} (conflict)"
@@ -660,6 +677,11 @@ def state() -> dict:
                 # A run the owner said needs no reply (e.g. only a merge conflict was fixed): state.json
                 # tickets.<KEY>.reply_waived_session names that run's session; a later run asks again.
                 waived = fb.get("reply_waived_session") and fb.get("reply_waived_session") == work.get("session_id")
+                # A conflict fix nobody asked for (no open conflict request from the reviewer) needs no reply of its
+                # own: the card keeps the reply of the turn before it, e.g. "Sent for review" stays Waiting for review.
+                prev = conflict_turn_after(work["thread_ts"]) if replied is False and not conflict_open else None
+                if prev is not None:
+                    waived = prev == 0.0 or (owner_replied_since(rt, prev, ttl) is True if rt else False)
                 if replied is False and not waived:
                     reply = {"needed": True, "finished": work.get("finished_at"),
                              "mode": "fix" if work.get("mode") == "fix" else "migrate", "has_thread": bool(rt)}
